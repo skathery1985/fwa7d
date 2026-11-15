@@ -2,27 +2,48 @@ import os
 import sys
 import json
 import time
+import logging
 import argparse
 import datetime
 import urllib.request
 import urllib.error
 
+# Configure file and console logging following industry best practices
+LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+LOG_FILE = os.path.join(LOG_DIR, "extract_corners.log")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+logger = logging.getLogger("PredictF1.CornerTelemetry")
+
+
 def fetch_json(url: str, retries: int = 4):
+    """Fetches JSON payload from URL with automatic retry on rate-limit (429)."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (PredictF1/1.0)"})
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(req, timeout=30) as response:
-                return json.loads(response.read().decode('utf-8'))
+                return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 wait_time = 3.5 * (attempt + 1)
-                print(f"⏳ OpenF1 Rate limit (429). Pausing {wait_time}s before retry...")
+                logger.warning(f"⏳ OpenF1 Rate limit (429) on {url}. Pausing {wait_time}s before retry...")
                 time.sleep(wait_time)
             else:
+                logger.error(f"HTTP {e.code} error fetching {url}: {e.reason}")
                 return None
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Attempt {attempt + 1}/{retries} failed for {url}: {exc}")
             time.sleep(1.0)
     return None
+
 
 def get_official_schedule(season: int):
     """Fetches official championship rounds from Ergast/Jolpi."""
@@ -30,7 +51,7 @@ def get_official_schedule(season: int):
     data = fetch_json(url)
     if not data or "MRData" not in data or "RaceTable" not in data["MRData"]:
         return []
-    
+
     races = data["MRData"]["RaceTable"].get("Races", [])
     schedule = []
     for r in races:
@@ -39,9 +60,10 @@ def get_official_schedule(season: int):
                 "round": int(r["round"]),
                 "race_name": r.get("raceName", ""),
                 "circuit_id": r.get("Circuit", {}).get("circuitId", ""),
-                "date": r.get("date", "")
+                "date": r.get("date", ""),
             })
     return sorted(schedule, key=lambda x: x["round"])
+
 
 def find_matching_meeting(official_race: dict, openf1_meetings: list):
     """Matches an official FIA calendar round to OpenF1 meeting."""
@@ -69,7 +91,11 @@ def find_matching_meeting(official_race: dict, openf1_meetings: list):
         if r_circuit and (r_circuit in m_circuit or r_circuit in m_name):
             return m
 
-    keywords = ["baku", "monza", "silverstone", "monaco", "spa", "suzuka", "miami", "melbourne", "shanghai", "zandvoort", "hungaroring", "catalunya", "austria", "mexico", "interlagos", "vegas", "losail", "yas marina"]
+    keywords = [
+        "baku", "monza", "silverstone", "monaco", "spa", "suzuka", "miami",
+        "melbourne", "shanghai", "zandvoort", "hungaroring", "catalunya",
+        "austria", "mexico", "interlagos", "vegas", "losail", "yas marina",
+    ]
     for kw in keywords:
         if kw in r_name:
             for m in openf1_meetings:
@@ -77,48 +103,84 @@ def find_matching_meeting(official_race: dict, openf1_meetings: list):
                     return m
     return None
 
+
+def resolve_rounds_to_process(official_schedule: list, round_arg: str):
+    """
+    Resolves the '--round' CLI argument into a list of official race entries.
+    Supports:
+      - 'all': all rounds in the season schedule
+      - 'latest': all rounds up to today's UTC date (and most recent completed round)
+      - '<number>': specific round number (e.g. '1', '2')
+    """
+    cleaned = (round_arg or "all").strip().lower()
+
+    if cleaned == "all":
+        return official_schedule
+
+    if cleaned == "latest":
+        today_iso = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        past_or_today = [
+            r for r in official_schedule
+            if r.get("date") and r["date"] <= today_iso
+        ]
+        # Return all rounds up to today so any previously missed round is also extracted
+        # (already-extracted rounds are automatically skipped unless --force is set).
+        if past_or_today:
+            return past_or_today
+        # Fallback if no race dates have passed yet: check the first round
+        return official_schedule[:1]
+
+    try:
+        req_round = int(cleaned)
+        return [r for r in official_schedule if r["round"] == req_round]
+    except ValueError:
+        logger.error(f"Invalid --round value '{round_arg}'. Expected 'all', 'latest', or an integer round number.")
+        return []
+
+
 def extract_single_round(season: int, official_round: int, meeting: dict, session_name_filter: str = "Race", force: bool = False):
+    """Extracts per-lap corner telemetry and fastest lap benchmarks for a single round."""
     meeting_key = meeting["meeting_key"]
     circuit_key = meeting.get("circuit_key")
     event_name = meeting.get("meeting_name", f"Round {official_round}")
-    
+
     round_dir = os.path.join("telemetry", str(season), f"{official_round:02d}")
     laps_dir = os.path.join(round_dir, "laps")
     index_path = os.path.join(round_dir, "corners.json")
 
     if os.path.exists(index_path) and os.path.exists(laps_dir) and len(os.listdir(laps_dir)) > 10 and not force:
-        print(f"⏩ Skipping {season} Round {official_round:02d} ({event_name}): Already extracted!")
+        logger.info(f"⏩ Skipping {season} Round {official_round:02d} ({event_name}): Already extracted!")
         return True
 
-    print(f"\n=======================================================")
-    print(f"🏁 Processing ALL LAPS & CORNERS: {season} Round {official_round:02d} - {event_name}")
-    print(f"=======================================================")
+    logger.info("=======================================================")
+    logger.info(f"🏁 Processing ALL LAPS & CORNERS: {season} Round {official_round:02d} - {event_name}")
+    logger.info("=======================================================")
 
     # 1. Fetch Circuit Corners
     corners_url = meeting.get("circuit_info_url") or f"https://api.multiviewer.app/api/v1/circuits/{circuit_key}/{season}"
     circuit_data = fetch_json(corners_url)
     corners = circuit_data.get("corners", []) if circuit_data else []
     total_corners = len(corners)
-    print(f"✓ Found {total_corners} corners for circuit {circuit_key}")
+    logger.info(f"✓ Found {total_corners} corners for circuit {circuit_key}")
 
     # 2. Find Requested Session
     sessions = fetch_json(f"https://api.openf1.org/v1/sessions?meeting_key={meeting_key}")
     if not sessions:
-        print(f"⏭ Skipping: No sessions found.")
+        logger.warning("⏭ Skipping: No sessions found.")
         return False
 
     target_sess = next((s for s in sessions if session_name_filter.lower() in s.get("session_name", "").lower()), None)
     if not target_sess:
-        print(f"⏭ Skipping: Session '{session_name_filter}' not found.")
+        logger.warning(f"⏭ Skipping: Session '{session_name_filter}' not found.")
         return False
 
     session_key = target_sess["session_key"]
-    print(f"✓ Found Session: {target_sess.get('session_name')} (Key: {session_key})")
+    logger.info(f"✓ Found Session: {target_sess.get('session_name')} (Key: {session_key})")
 
     # 3. Fetch ALL Drivers
     drivers_data = fetch_json(f"https://api.openf1.org/v1/drivers?session_key={session_key}")
     if not drivers_data:
-        print(f"⏭ Skipping: No driver data found.")
+        logger.warning("⏭ Skipping: No driver data found.")
         return False
 
     # Structure to hold data: lap_number -> { drivers: { CODE: { corners: [...] } } }
@@ -150,7 +212,7 @@ def extract_single_round(season: int, official_round: int, meeting: dict, sessio
         fastest_lap_obj = min(valid_laps, key=lambda x: x["lap_duration"])
         fastest_lap_num = fastest_lap_obj.get("lap_number")
 
-        print(f"  🏎️ Processing Driver: {code} ({len(valid_laps)} laps)")
+        logger.info(f"  🏎️ Processing Driver: {code} ({len(valid_laps)} laps)")
 
         # Map car_data by timestamp index for instant lookups
         car_dates = [p["date"] for p in car_data]
@@ -169,11 +231,10 @@ def extract_single_round(season: int, official_round: int, meeting: dict, sessio
                     "event_name": event_name,
                     "lap": lap_num,
                     "total_corners": total_corners,
-                    "drivers": {}
+                    "drivers": {},
                 }
 
             # Slice car data for this exact lap
-            # Find start index
             idx_start = next((i for i, d_str in enumerate(car_dates) if d_str >= start_date), -1)
             if idx_start == -1:
                 continue
@@ -198,13 +259,13 @@ def extract_single_round(season: int, official_round: int, meeting: dict, sessio
                     "rpm": pt.get("rpm"),
                     "throttle": pt.get("throttle"),
                     "brake": pt.get("brake"),
-                    "drs": pt.get("drs") # Active aero mode
+                    "drs": pt.get("drs"),
                 })
 
             driver_lap_payload = {
                 "driver_number": d_num,
                 "lap_time": lap_duration,
-                "corners": driver_corners
+                "corners": driver_corners,
             }
 
             laps_store[lap_num]["drivers"][code] = driver_lap_payload
@@ -215,11 +276,11 @@ def extract_single_round(season: int, official_round: int, meeting: dict, sessio
                     "driver_number": d_num,
                     "fastest_lap": fastest_lap_num,
                     "lap_time": lap_duration,
-                    "corners": driver_corners
+                    "corners": driver_corners,
                 }
 
     if not laps_store:
-        print("⚠ No valid laps extracted.")
+        logger.warning("⚠ No valid laps extracted.")
         return False
 
     # 4. Save per-lap files
@@ -239,55 +300,56 @@ def extract_single_round(season: int, official_round: int, meeting: dict, sessio
         "session": target_sess.get("session_name"),
         "total_corners": total_corners,
         "available_laps": sorted_laps,
-        "drivers": fastest_benchmark
+        "drivers": fastest_benchmark,
     }
 
     with open(index_path, "w", encoding="utf-8") as f:
         json.dump(index_payload, f, indent=2)
 
-    print(f"💾 Saved {len(sorted_laps)} lap files in: {laps_dir}")
-    print(f"💾 Saved benchmark index in: {index_path}")
+    logger.info(f"💾 Saved {len(sorted_laps)} lap files in: {laps_dir}")
+    logger.info(f"💾 Saved benchmark index in: {index_path}")
     return True
 
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Extract OpenF1 per-lap corner telemetry.")
     parser.add_argument("--season", type=str, default="2026")
-    parser.add_argument("--round", type=str, default="all")
+    parser.add_argument("--round", type=str, default="all", help="Round number (e.g. '1'), 'latest', or 'all'")
     parser.add_argument("--session", type=str, default="Race")
     parser.add_argument("--force", action="store_true", help="Force overwrite existing files")
     args = parser.parse_args()
 
     s_year = int(args.season)
 
-    print(f"📅 Fetching official {s_year} championship schedule...")
+    logger.info(f"📅 Fetching official {s_year} championship schedule...")
     official_schedule = get_official_schedule(s_year)
     if not official_schedule:
-        print("Failed to fetch official calendar.")
+        logger.error("Failed to fetch official calendar.")
         return
 
-    print(f"📅 Fetching OpenF1 {s_year} meetings...")
+    logger.info(f"📅 Fetching OpenF1 {s_year} meetings...")
     meetings = fetch_json(f"https://api.openf1.org/v1/meetings?year={s_year}") or []
     gp_meetings = [m for m in meetings if "testing" not in m.get("meeting_name", "").lower()]
 
-    if args.round.lower() == "all":
-        rounds_to_process = official_schedule
-    else:
-        req_round = int(args.round)
-        rounds_to_process = [r for r in official_schedule if r["round"] == req_round]
+    rounds_to_process = resolve_rounds_to_process(official_schedule, args.round)
+    if not rounds_to_process:
+        logger.warning(f"No matching rounds found for --round={args.round}")
+        return
 
     successful = 0
     for official_race in rounds_to_process:
         rnd = official_race["round"]
         matched_meeting = find_matching_meeting(official_race, gp_meetings)
-        
+
         if not matched_meeting:
-            print(f"⚠ Could not match official Round {rnd:02d} ({official_race['race_name']}) in OpenF1.")
+            logger.warning(f"⚠ Could not match official Round {rnd:02d} ({official_race['race_name']}) in OpenF1.")
             continue
 
         if extract_single_round(s_year, rnd, matched_meeting, args.session, force=args.force):
             successful += 1
 
-    print(f"\n🎉 Finished! Processed {successful}/{len(rounds_to_process)} rounds.")
+    logger.info(f"🎉 Finished! Processed {successful}/{len(rounds_to_process)} rounds.")
+
 
 if __name__ == "__main__":
     main()
